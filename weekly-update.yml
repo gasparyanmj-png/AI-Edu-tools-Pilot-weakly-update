@@ -1,0 +1,91 @@
+name: Weekly Catalog Update
+
+# Discovers new AI/education tools once a week and opens a PR with the
+# review queue (candidates.json) + a human-readable digest (digest.md).
+# NOTHING is published automatically — a curator reviews the PR, sets the
+# integrity flag, and the apply step runs on merge.
+
+on:
+  schedule:
+    - cron: '0 9 * * 1'      # Every Monday 09:00 UTC
+  workflow_dispatch: {}        # Allow manual runs from the Actions tab
+  push:
+    branches: [main]           # apply job runs after a review PR is merged
+
+permissions:
+  contents: write              # create branches/commits
+  pull-requests: write         # open the review PR
+
+jobs:
+  discover:
+    # Only run discovery on the schedule or a manual trigger — not on every push.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install -r updater/requirements.txt
+
+      - name: Run discovery
+        id: discover
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python updater/run.py
+
+      - name: Open review PR
+        if: steps.discover.outputs.candidate_count != '0'
+        uses: peter-evans/create-pull-request@v6
+        with:
+          branch: catalog/weekly-update
+          delete-branch: true
+          title: "Weekly catalog update — review queue"
+          commit-message: "chore: weekly tool discovery (candidates for review)"
+          body: |
+            ## Weekly catalog discovery
+
+            This PR was opened automatically. It adds **${{ steps.discover.outputs.candidate_count }}**
+            candidate tool(s) to the review queue.
+
+            ### How to review
+            1. Read `updater/digest.md` for the human-readable summary.
+            2. Verify each tool against its **sources** — do not trust the auto-drafted text.
+            3. In `updater/candidates.json`, for each tool you approve:
+               - change `"integrity"` from `"PENDING_REVIEW"` to `allowed` / `restricted` / `prohibited`
+               - write a short `"integrityNote"`
+            4. Leave anything you reject as `PENDING_REVIEW` (or delete it).
+            5. Merge. The apply step splices approved tools into `index.html`.
+
+            > ⚠️ Tools left as `PENDING_REVIEW` are **not** published.
+          labels: |
+            catalog-update
+            needs-review
+
+  # Runs on merge to main: splices approved tools into index.html.
+  apply:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Apply approved candidates
+        run: python updater/apply.py
+      - name: Commit applied changes
+        run: |
+          if [[ -n "$(git status --porcelain)" ]]; then
+            git config user.name  "catalog-bot"
+            git config user.email "catalog-bot@users.noreply.github.com"
+            git add index.html updater/candidates.json
+            git commit -m "chore: apply approved tools to catalog"
+            git push
+          else
+            echo "No approved candidates to apply."
+          fi
